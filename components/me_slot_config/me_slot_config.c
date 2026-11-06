@@ -218,6 +218,8 @@ int init_slots(void){
 			start_encoder_inc_task(i);	// W, C
 		}else if(!strcmp(mode, "encoderAS5600")){
 			start_encoderAS5600_task(i); // W, C
+		}else if(!strcmp(mode, "briterEncoderCANopen")){
+			start_briterEncoderCANopen_task(i);
 		}else if(!strcmp(mode, "benewakeTOF")){
 			start_benewakeTOF_task(i);	// W, NOC
 		}else if(!strcmp(mode, "TOFxxxF")){

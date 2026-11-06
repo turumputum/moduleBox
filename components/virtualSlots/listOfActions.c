@@ -37,11 +37,16 @@ extern stateStruct me_state;
 
 typedef enum{
     LOACMD_execute = 0,
+    LOACMD_stop,
 } LOACMD;
 
 typedef struct __tag_LOA_CONFIG{
     int             errFileNotFoundReport;
     int             active_state;
+    int             loopMode;
+    int             executeToEnd;
+    int             playing;
+    int             stopRequested;
     STDCOMMANDS     cmds;
 
     /* FIFO имён файлов. Пока проигрывается один сценарий, пришедшие execute
@@ -65,10 +70,19 @@ void configure_listOfActions(PLOA_CONFIG c, int slot_num){
     c->active_state = !get_option_flag_val(slot_num, "disableOnStart");
     ESP_LOGD(TAG, "[listOfActions_%d] Initial active_state:%d", slot_num, c->active_state);
 
+    /* Повторять текущий файл до команды stop
+    */
+    c->loopMode = get_option_flag_val(slot_num, "loopMode");
+
+    /* По команде stop доиграть текущий проход файла до конца
+       Без флага выполнение прерывается сразу, в том числе во время delay_ms
+    */
+    c->executeToEnd = get_option_flag_val(slot_num, "executeToEnd");
+
     // Standard topic
     {
-        char t_str[strlen(me_config.deviceName) + strlen("/listOfActions_0") + 3];
-        sprintf(t_str, "%s/listOfActions_%d", me_config.deviceName, slot_num);
+        char t_str[MAX_STRING_LENGTH];
+        snprintf(t_str, sizeof(t_str), "%s/listOfActions_%d", me_config.deviceName, slot_num);
         me_state.action_topic_list[slot_num] = strdup(t_str);
         me_state.trigger_topic_list[slot_num] = strdup(t_str);
         ESP_LOGD(TAG, "Standart topic:%s", me_state.action_topic_list[slot_num]);
@@ -80,6 +94,11 @@ void configure_listOfActions(PLOA_CONFIG c, int slot_num){
        Строка delay_ms:<N> в файле - пауза на N мс
     */
     stdcommand_register(&c->cmds, LOACMD_execute, "action/execute", PARAMT_string);
+
+    /* Остановить текущий файл - сразу или в конце прохода при executeToEnd
+       Очередь запусков очищается - после остановки модуль ждет новый execute
+    */
+    stdcommand_register(&c->cmds, LOACMD_stop, "action/stop", PARAMT_none);
 
     /* Имя файла, который не удалось открыть
     */
@@ -121,7 +140,7 @@ static int loa_pending_pop(PLOA_CONFIG c, char * out){
 
 /* Разбор одной команды. Вызывается и в холостом ожидании, и между строками
    проигрываемого файла - поэтому единая точка. Возвращает 1, если проигрывание
-   надо прервать (модуль выключили). */
+   надо прервать (stop без executeToEnd или модуль выключили). */
 static int loa_handle_command(PLOA_CONFIG c, int cmd, PSTDCOMMAND_PARAMS params, int slot_num){
     switch(cmd){
         case -1: // none
@@ -145,7 +164,7 @@ static int loa_handle_command(PLOA_CONFIG c, int cmd, PSTDCOMMAND_PARAMS params,
             break;
 
         case LOACMD_execute:
-            if(!c->active_state) break;
+            if(!c->active_state || c->stopRequested) break;
             if(params->count > 0 && params->p[0].p != NULL && strlen(params->p[0].p) > 0){
                 if(loa_pending_push(c, params->p[0].p)){
                     ESP_LOGD(TAG, "[listOfActions_%d] queued:%s (pending:%d)",
@@ -158,6 +177,12 @@ static int loa_handle_command(PLOA_CONFIG c, int cmd, PSTDCOMMAND_PARAMS params,
                 ESP_LOGW(TAG, "[listOfActions_%d] execute without filename", slot_num);
             }
             break;
+
+        case LOACMD_stop:
+            c->pendingCount = 0;
+            if(!c->playing) break;
+            c->stopRequested = 1;
+            return !c->executeToEnd;
     }
     return 0;
 }
@@ -172,11 +197,23 @@ static int loa_pump_commands(PLOA_CONFIG c, PSTDCOMMAND_PARAMS params, int slot_
     return 0;
 }
 
+// Пауза с приемом команд - execute не сокращает ее, stop может прервать
+static int loa_delay(PLOA_CONFIG c, PSTDCOMMAND_PARAMS params, int slot_num, TickType_t duration){
+    TickType_t start = xTaskGetTickCount();
+    TickType_t elapsed;
+    while((elapsed = xTaskGetTickCount() - start) < duration){
+        int cmd = stdcommand_receive(&c->cmds, params, duration - elapsed);
+        if(loa_handle_command(c, cmd, params, slot_num)) return 1;
+    }
+    return loa_pump_commands(c, params, slot_num);
+}
+
 /* Проиграть один файл сценария. Каждая непустая строка - правая часть
    кросслинка без имени устройства; дописываем deviceName и отдаём в executor.
    Темпа не задаём: execute() шлёт в executor_queue блокирующе, поэтому на
    переполнении очереди мы просто ждём, пока executor разгребёт, и продолжаем. */
 static void loa_play_file(PLOA_CONFIG c, const char * name, PSTDCOMMAND_PARAMS params, int slot_num){
+    c->stopRequested = 0;
     char path[sizeof("/sdcard/") + LOA_FILENAME_MAX];
     snprintf(path, sizeof(path), "/sdcard/%s", name);
 
@@ -187,11 +224,23 @@ static void loa_play_file(PLOA_CONFIG c, const char * name, PSTDCOMMAND_PARAMS p
         return;
     }
     ESP_LOGD(TAG, "[listOfActions_%d] playing:%s", slot_num, path);
+    c->playing = 1;
 
     char line[LOA_LINE_MAX];
     int lineNum = 0;
 
-    while(fgets(line, sizeof(line), file)){
+    while(1){
+        // Проверяем команды также перед первой строкой и на границе проходов
+        if(loa_pump_commands(c, params, slot_num)) break;
+        if(!fgets(line, sizeof(line), file)){
+            if(ferror(file) || !c->loopMode || c->stopRequested) break;
+            // Даже пустой файл должен уступать процессор другим задачам
+            vTaskDelay(1);
+            if(loa_pump_commands(c, params, slot_num) || c->stopRequested) break;
+            rewind(file);
+            lineNum = 0;
+            continue;
+        }
         lineNum++;
 
         /* Строка не влезла в буфер: fgets разорвал бы её пополам, и хвост ушёл
@@ -218,15 +267,13 @@ static void loa_play_file(PLOA_CONFIG c, const char * name, PSTDCOMMAND_PARAMS p
             action[--len] = '\0';
         }
 
-        /* Спецслово delay_ms:<N> - пауза сценария. Замораживает весь модуль:
-           команды, пришедшие за это время, разбираются после паузы (ниже, как
-           и после обычной строки), так что enable 0 оборвёт сценарий уже там. */
+        /* Спецслово delay_ms:<N> - пауза сценария с приемом команд
+           stop без executeToEnd и enable 0 прерывают ее сразу */
         if(strncmp(action, "delay_ms:", 9) == 0){
             int ms = atoi(action + 9);
             if(ms < 0) ms = 0;
             ESP_LOGD(TAG, "[listOfActions_%d] %s:%d delay %d ms", slot_num, name, lineNum, ms);
-            vTaskDelay(pdMS_TO_TICKS(ms));
-            if(loa_pump_commands(c, params, slot_num)){
+            if(loa_delay(c, params, slot_num, pdMS_TO_TICKS(ms))){
                 ESP_LOGD(TAG, "[listOfActions_%d] playback aborted at %s:%d", slot_num, name, lineNum);
                 break;
             }
@@ -252,6 +299,8 @@ static void loa_play_file(PLOA_CONFIG c, const char * name, PSTDCOMMAND_PARAMS p
     }
 
     fclose(file);
+    c->playing = 0;
+    c->stopRequested = 0;
 }
 
 void listOfActions_task(void *arg){

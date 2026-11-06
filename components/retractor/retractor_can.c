@@ -22,8 +22,7 @@ static const char *TAG = "RETRACTOR_CAN";
 esp_err_t rcan_init(int tx_pin, int rx_pin, rcan_bitrate_t bitrate)
 {
     twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(tx_pin, rx_pin, TWAI_MODE_NORMAL);
-    // Драйвер сам шлёт оценки энкодера раз в 10 мс, плюс запас под кадры
-    // будущего энкодера на той же линии
+    // Драйвер шлёт оценки раз в 10 мс, плюс внешний энкодер на той же линии.
     g_config.rx_queue_len = 32;
     g_config.tx_queue_len = 8;
 
@@ -194,7 +193,13 @@ int od_frame_cmd(uint8_t node, const twai_message_t *msg)
     if (msg->extd || msg->rtr || (msg->identifier >> 5) != node) {
         return -1;
     }
-    return msg->identifier & 0x1F;
+    // Ответы CANSimple, которые разбирает модуль, содержат восемь байт.
+    // Укороченный кадр не должен обновлять таймеры исправности или положение.
+    int cmd = msg->identifier & 0x1F;
+    if ((cmd == OD_CMD_HEARTBEAT || cmd == OD_CMD_ENCODER_ESTIMATES ||
+         cmd == OD_CMD_GET_ERROR || cmd == OD_CMD_GET_VERSION ||
+         cmd == OD_CMD_BUS_VOLTAGE_CURRENT) && msg->data_length_code != 8) return -1;
+    return cmd;
 }
 
 uint32_t od_get_u32(const twai_message_t *msg, int offset)

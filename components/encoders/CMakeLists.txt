@@ -1,6 +1,7 @@
 file(GLOB_RECURSE MODULE_FILES
     "encoder_inc.c"
     "encoder_as5600.c"
+    "briterEncoderCANopen.c"
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)

@@ -247,6 +247,88 @@ static int handler(void *user, const char *section, const char *name, const char
 	return 1;
 }
 
+/* ============ Диагностика разбора config.ini ============
+   ini_parse не останавливается на ошибке и возвращает только номер ПЕРВОЙ плохой строки.
+   Обёртка над handler логирует каждый неизвестный ключ с номером строки, а синтаксическую
+   ошибку (строка без '=', секция без ']', строка длиннее буфера парсера) печатаем после
+   разбора, перечитав эту строку из файла. */
+
+#define CFG_DIAG_MAX_LOG 10   /* не заливать лог, если ошибок много */
+
+static struct {
+	int unknown;          /* сколько неизвестных ключей */
+	int first_unknown;    /* строка первого неизвестного ключа */
+} cfg_diag;
+
+static int handler_diag(void *user, const char *section, const char *name, const char *value, int lineno) {
+	if (handler(user, section, name, value)) return 1;
+	if (cfg_diag.unknown == 0) cfg_diag.first_unknown = lineno;
+	if (cfg_diag.unknown < CFG_DIAG_MAX_LOG)
+		ESP_LOGE(TAG, "  line %d: unknown key [%s] %s = '%.64s'", lineno, section, name, value);
+	cfg_diag.unknown++;
+	return 0;
+}
+
+/* Напечатать строку lineno так, как её видит ini-парсер (fgets кусками по INI_INITIAL_ALLOC). */
+static void cfg_log_line(const char *path, int lineno) {
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char *line = malloc(INI_INITIAL_ALLOC);
+	if (!line) { fclose(f); return; }
+	int n = 0;
+	while (fgets(line, INI_INITIAL_ALLOC, f)) {
+		if (++n != lineno) continue;
+		size_t len = strlen(line);
+		bool cut = (len == INI_INITIAL_ALLOC - 1 && line[len - 1] != '\n');
+		while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+		if (cut)
+			ESP_LOGE(TAG, "  line %d: too long, parser buffer is %d chars - line is split, its tail is read as garbage", lineno, INI_INITIAL_ALLOC - 1);
+		else if (n > 1 && len == 0)
+			ESP_LOGE(TAG, "  line %d: tail of the previous too long line", lineno);
+		else
+			ESP_LOGE(TAG, "  line %d: syntax error (no '=' or no ']'): '%.80s'", lineno, line);
+		break;
+	}
+	free(line);
+	fclose(f);
+}
+
+/* Разобрать config.ini с подробным логом причины отказа. true - файл принят. */
+static bool cfg_parse(const char *path, const char *what) {
+	struct stat st;
+	if (path[0] == 0) {
+		ESP_LOGE(TAG, "%s: path is empty", what);
+		return false;
+	}
+	if (stat(path, &st) != 0) {
+		ESP_LOGE(TAG, "%s: '%s' not found (errno %d)", what, path, errno);
+		return false;
+	}
+	if (st.st_size < 102) {
+		ESP_LOGE(TAG, "%s: '%s' too small: %ld bytes (min 102) - file truncated?", what, path, (long)st.st_size);
+		return false;
+	}
+
+	memset(&cfg_diag, 0, sizeof(cfg_diag));
+	int res = ini_parse(path, handler_diag, &me_config);
+	if (res == 0) return true;
+
+	if (res == -1) {
+		ESP_LOGE(TAG, "%s: open failed (errno %d)", what, errno);
+	} else if (res == -2) {
+		ESP_LOGE(TAG, "%s: out of memory in ini parser", what);
+	} else {
+		ESP_LOGE(TAG, "%s: rejected, first bad line %d, size %ld bytes, unknown keys: %d",
+			what, res, (long)st.st_size, cfg_diag.unknown);
+		if (cfg_diag.unknown > CFG_DIAG_MAX_LOG)
+			ESP_LOGE(TAG, "  ... and %d more unknown keys", cfg_diag.unknown - CFG_DIAG_MAX_LOG);
+		/* Первая ошибка не от handler - значит синтаксис, покажем строку */
+		if (cfg_diag.unknown == 0 || res < cfg_diag.first_unknown)
+			cfg_log_line(path, res);
+	}
+	return false;
+}
+
 void load_Default_Config(void) {
 	uint32_t startTick = xTaskGetTickCount();
 	uint32_t heapBefore = xPortGetFreeHeapSize();
@@ -396,14 +478,17 @@ static char * cfg_read_file(const char *path, uint32_t *out_len){
 /* Прочитать валидный бэкап из раздела. malloc-байты config или NULL. */
 static char * cfgbak_load(uint32_t *out_len){
 	const esp_partition_t *p = cfgbak_part();
-	if (!p) return NULL;
+	if (!p){ ESP_LOGE(TAG, "cfgbak: partition not found"); return NULL; }
 	cfgbak_hdr_t h;
-	if (esp_partition_read(p, 0, &h, sizeof(h)) != ESP_OK) return NULL;
-	if (h.magic != CFGBAK_MAGIC || h.len == 0 || sizeof(h) + h.len > p->size) return NULL;
+	if (esp_partition_read(p, 0, &h, sizeof(h)) != ESP_OK){ ESP_LOGE(TAG, "cfgbak: header read failed"); return NULL; }
+	if (h.magic != CFGBAK_MAGIC || h.len == 0 || sizeof(h) + h.len > p->size){
+		ESP_LOGE(TAG, "cfgbak: no valid backup (magic 0x%08lx, len %lu)", (unsigned long)h.magic, (unsigned long)h.len);
+		return NULL;
+	}
 	char *buf = malloc(h.len);
-	if (!buf) return NULL;
-	if (esp_partition_read(p, sizeof(h), buf, h.len) != ESP_OK){ free(buf); return NULL; }
-	if (esp_rom_crc32_le(0, (const uint8_t*)buf, h.len) != h.crc){ free(buf); return NULL; }
+	if (!buf){ ESP_LOGE(TAG, "cfgbak: no memory for %lu bytes", (unsigned long)h.len); return NULL; }
+	if (esp_partition_read(p, sizeof(h), buf, h.len) != ESP_OK){ ESP_LOGE(TAG, "cfgbak: data read failed"); free(buf); return NULL; }
+	if (esp_rom_crc32_le(0, (const uint8_t*)buf, h.len) != h.crc){ ESP_LOGE(TAG, "cfgbak: CRC mismatch"); free(buf); return NULL; }
 	*out_len = h.len;
 	return buf;
 }
@@ -449,15 +534,15 @@ static esp_err_t cfgbak_restore(const char *path){
 	char tmp[128];
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 	FILE *f = fopen(tmp, "wb");
-	if (!f){ free(buf); return ESP_FAIL; }
+	if (!f){ ESP_LOGE(TAG, "cfgbak: can't create '%s' (errno %d)", tmp, errno); free(buf); return ESP_FAIL; }
 	size_t wr = fwrite(buf, 1, len, f);
 	fflush(f);
 	fsync(fileno(f));
 	fclose(f);
 	free(buf);
-	if (wr != len){ remove(tmp); return ESP_FAIL; }
+	if (wr != len){ ESP_LOGE(TAG, "cfgbak: written %u of %lu bytes", (unsigned)wr, (unsigned long)len); remove(tmp); return ESP_FAIL; }
 	remove(path);
-	if (rename(tmp, path) != 0) return ESP_FAIL;
+	if (rename(tmp, path) != 0){ ESP_LOGE(TAG, "cfgbak: rename to '%s' failed (errno %d)", path, errno); return ESP_FAIL; }
 	return ESP_OK;
 }
 
@@ -467,26 +552,20 @@ uint8_t loadConfig(void) {
 
 	ESP_LOGD(TAG, "Init config");
 
-	struct stat st;
 	bool loaded = false;
 
 	/* 1) Штатный config.ini */
-	if (me_config.configFile[0] != 0 &&
-	    stat(me_config.configFile, &st) == 0 && st.st_size >= 102) {
-		if (ini_parse(me_config.configFile, handler, &me_config) == 0) {
-			loaded = true;
-		} else {
-			ESP_LOGE(TAG, "config.ini parse failed, trying cfgbak backup");
-		}
+	if (cfg_parse(me_config.configFile, "config.ini")) {
+		loaded = true;
 	} else {
-		ESP_LOGW(TAG, "config.ini missing or too small, trying cfgbak backup");
+		ESP_LOGE(TAG, "config.ini parse failed, trying cfgbak backup");
 	}
 
 	/* 2) Не вышло - восстанавливаем из раздела cfgbak и парсим восстановленный */
 	if (!loaded) {
-		if (cfgbak_restore(me_config.configFile) == ESP_OK &&
-		    stat(me_config.configFile, &st) == 0 && st.st_size >= 102 &&
-		    ini_parse(me_config.configFile, handler, &me_config) == 0) {
+		if (cfgbak_restore(me_config.configFile) != ESP_OK) {
+			ESP_LOGE(TAG, "cfgbak restore failed");
+		} else if (cfg_parse(me_config.configFile, "restored config.ini")) {
 			ESP_LOGW(TAG, "config.ini restored from cfgbak backup partition");
 			loaded = true;
 		}

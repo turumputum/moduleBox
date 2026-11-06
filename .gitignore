@@ -28,6 +28,7 @@ bootldsd/loader/dependencies.lock
 slot_test_run.out
 pyTest/slot_test_run.out
 pyTest/slot_test_logs/
+/slot_test_logs/
 
 # python bytecode
 pyTest/__pycache__/

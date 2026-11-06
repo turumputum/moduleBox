@@ -8,6 +8,7 @@ endif()
 
 idf_component_register(SRCS
                         "retractor_can.c"
+                        "retractor_motion.c"
                         ${GENERATED_FILES}
                         ${MODULE_FILES}
                     INCLUDE_DIRS "include" ${CMAKE_CURRENT_BINARY_DIR}
