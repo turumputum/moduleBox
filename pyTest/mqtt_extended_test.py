@@ -17,7 +17,7 @@ MQTT Extended Test Suite для moduleBox
   6. Активный пинг: system/getNETstatus → JSON
   7. Активный пинг: system/getFreeDisk → ответ
   8. QOS проверка (min(pub_qos, sub_qos))
-  9. Retain = false (новый подписчик не получает старое)
+  9. Новый подписчик получает сохранённое state=1
  10. LWT при перезагрузке (state=0 → state=1)
  11. Авторизация: отказ без пароля (если --auth)
  12. Watchdog: проверка через лог (если --watchdog)
@@ -914,9 +914,7 @@ def main():
         else:
             runner.record("QOS публикации", False, "Нет данных state")
 
-        # ────────────── ТЕСТ 9: Retain = false ──────────────
-        log_head("Тест 9: retain = false")
-        # Подключаемся новым клиентом — не должны получить retained state
+        log_head("Тест 9: сохранённое состояние MQTT")
         try:
             checker = MQTTListener(
                 "127.0.0.1", port,
@@ -924,19 +922,14 @@ def main():
                 ca_cert=broker.ca_cert, client_id="mb_retain_check")
             checker.subscribe(state_topic)
             checker.start()
-            time.sleep(3)
+            checker.wait(state_topic, timeout=3)
             retain_msg = checker.get(state_topic)
             checker.stop()
 
-            if retain_msg is None:
-                runner.record("Retain = false", True, "новый подписчик НЕ получил старое сообщение")
-            elif retain_msg[1]:  # retain flag
-                runner.record("Retain = false", False, f"ПОЛУЧЕНО retained: '{retain_msg[0]}'")
-            else:
-                # Получили не-retained сообщение — контроллер отправил новое (маловероятно)
-                runner.record("Retain = false", True, "получено свежее (не retained) сообщение")
+            runner.record("Retained state=1", retain_msg is not None and retain_msg[:2] == ("1", True),
+                          f"получено {retain_msg}")
         except Exception as e:
-            runner.record("Retain = false", False, f"Ошибка проверки: {e}")
+            runner.record("Retained state=1", False, f"Ошибка проверки: {e}")
 
         # ────────────── ТЕСТ 10: LWT (перезагрузка) ──────────────
         log_head("Тест 10: LWT при перезагрузке")

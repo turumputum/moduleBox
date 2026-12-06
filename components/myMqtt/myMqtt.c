@@ -6,8 +6,6 @@
 #include "executor.h"
 #include "sdkconfig.h"
 
-#include "esp_netif.h"
-#include "mdns.h"
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include <inttypes.h>
@@ -28,7 +26,7 @@ char lifeTime_topic[100];
 
 esp_mqtt_client_handle_t client;
 
-char willTopic[255];
+static char willTopic[255];
 
 static esp_timer_handle_t mqtt_watchdog_timer = NULL;
 static bool mqtt_watchdog_running = false;  // флаг: таймер уже тикает
@@ -135,13 +133,17 @@ static void mqtt_liveness_start(void) {
 
 extern QueueHandle_t exec_mailbox;
 
-void mqtt_pub(const char *topic, const char *string){
-    int msg_id = esp_mqtt_client_publish(client, topic, string, 0, me_config.mqttQOS, 0);
+static void mqtt_publish(const char *topic, const char *string, bool retain){
+    int msg_id = esp_mqtt_client_publish(client, topic, string, 0, me_config.mqttQOS, retain);
     /* -1 - ошибка/нет соединения, -2 - переполнен outbox. Молча терять
        публикации нельзя: именно так пропадали отчёты незаметно. */
     if (msg_id < 0) {
         ESP_LOGD(TAG, "Publish failed, topic:%s, err=%d", topic, msg_id);
     }
+}
+
+void mqtt_pub(const char *topic, const char *string){
+    mqtt_publish(topic, string, false);
 }
 
 void mqtt_diag_snapshot(mqtt_diag_t *out){
@@ -243,8 +245,7 @@ static void mqtt_publish_presence(void)
 	char topicList_topic[255];
 	int count;
 
-	snprintf(willTopic, sizeof(willTopic), "clients/%s/state", me_config.deviceName);
-	mqtt_pub(willTopic, "1");
+	mqtt_publish(willTopic, "1", true);
 
 	snprintf(topic_list, sizeof(topic_list), "{ \"triggers\":[ ");
 	count = 0;
@@ -414,52 +415,21 @@ int mqtt_app_start(void)
         return -1;
     }
 
-	memset(willTopic, 0, sizeof(willTopic));
 	snprintf(willTopic, sizeof(willTopic), "clients/%s/state", me_config.deviceName);
 
-	char resolved_broker_host[64] = {0};
-	snprintf(resolved_broker_host, sizeof(resolved_broker_host), "%s", me_config.mqttBrokerAdress);
-
-	if(strstr(me_config.mqttBrokerAdress, ".local")!=NULL){
-		size_t broker_len = strlen(me_config.mqttBrokerAdress);
-		size_t host_len = broker_len;
-		if (broker_len > 6) {
-			host_len = broker_len - 6;  /* trim ".local" */
-		}
-		char hostname[64] = {0};
-		if (host_len >= sizeof(hostname)) {
-			host_len = sizeof(hostname) - 1;
-		}
-		memcpy(hostname, me_config.mqttBrokerAdress, host_len);
-		hostname[host_len] = '\0';
-		struct esp_ip4_addr addr;
-    	addr.addr = 0;
-    	ESP_LOGD(TAG, "Resolve hostname:%s", hostname);
-		esp_err_t err = mdns_query_a(hostname, 2000,  &addr);
-		if(err){
-			if(err == ESP_ERR_NOT_FOUND){
-				ESP_LOGW(TAG, "%s: Host was not found!", esp_err_to_name(err));
-			}
-			ESP_LOGE(TAG, "Query Failed: %s", esp_err_to_name(err));
-		}else{
-			ESP_LOGI(TAG, "Query A: %s.local resolved to: " IPSTR, hostname, IP2STR(&addr));
-			snprintf(resolved_broker_host, sizeof(resolved_broker_host), IPSTR, IP2STR(&addr));
-		}
-	}
-
-	// Build broker URI: mqtts:// for TLS, mqtt:// otherwise
-	const char *scheme = me_config.mqttTLS ? "mqtts" : "mqtt";
 	int default_port = me_config.mqttTLS ? 8883 : 1883;
-	char brokerUri[96];
-	snprintf(brokerUri, sizeof(brokerUri), "%s://%s:%d", scheme, resolved_broker_host, default_port);
-	ESP_LOGD(TAG, "Set brokerUri:%s", brokerUri);
+	ESP_LOGD(TAG, "MQTT broker: %s:%d", me_config.mqttBrokerAdress, default_port);
 	
     esp_mqtt_client_config_t mqtt_cfg = {
     	.credentials.client_id = me_config.deviceName,
-		.broker.address.uri = brokerUri,
+		// Транспорт разрешает имя через lwIP при каждом подключении, в том числе для .local.
+		.broker.address.hostname = me_config.mqttBrokerAdress,
+		.broker.address.transport = me_config.mqttTLS ? MQTT_TRANSPORT_OVER_SSL : MQTT_TRANSPORT_OVER_TCP,
+		.broker.address.port = default_port,
 		.session.keepalive = me_config.mqttKeepAlive,  // По умолчанию 60 — даёт запас при нагрузке на CPU
 		.session.last_will.topic = willTopic,
 		.session.last_will.msg = "0",
+		.session.last_will.retain = true,
 		// Таймаут сетевой операции: при half-open PINGREQ без PINGRESP в пределах
 		// этого окна породит ошибку транспорта -> DISCONNECTED -> reconnect.
 		.network.timeout_ms = 5000,
@@ -483,8 +453,6 @@ int mqtt_app_start(void)
 		ESP_LOGI(TAG, "MQTT TLS enabled (port %d, no CA verify)", default_port);
 	}
 
-	//ESP_LOGD(TAG, "Broker addr:%s", mqtt_cfg.uri);
-
     client = esp_mqtt_client_init(&mqtt_cfg);
     /* The last argument may be used to pass data to the event handler, in this example mqtt_event_handler */
     //ESP_ERROR_CHECK(esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL));
@@ -501,7 +469,7 @@ int mqtt_app_start(void)
 	mqtt_watchdog_start();
 	mqtt_liveness_start();
 
-	ESP_LOGI(TAG, "MQTT QOS=%d, WatchdogTimeout=%d sec, KeepAlive=%d sec, retain=false, TLS=%s, auth=%s",
+	ESP_LOGI(TAG, "MQTT QOS=%d, WatchdogTimeout=%d sec, KeepAlive=%d sec, state retain=true, TLS=%s, auth=%s",
 		me_config.mqttQOS, me_config.mqttWatchdogTimeout, me_config.mqttKeepAlive,
 		me_config.mqttTLS ? "on" : "off",
 		me_config.mqttLogin[0] ? "yes" : "no");

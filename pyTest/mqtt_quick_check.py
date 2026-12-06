@@ -13,9 +13,7 @@ MQTT Quick Check — быстрая проверка MQTT-настроек modul
   - Чтение статуса
   - Перезагрузка контроллера (--restart) для принудительного теста
 
-Поскольку retain=false, скрипт не получит state=1 если контроллер
-уже подключён. В таком случае скрипт проверяет связь через MQTT-пинг
-(отправляет команду на системный топик контроллера) и/или через USB.
+При подписке брокер возвращает последнее состояние контроллера из retained state.
 
 Требования:
   pip install paho-mqtt pyserial
@@ -229,14 +227,13 @@ def main():
 
     # Ждём данные от контроллера
     print(f"\n  Ожидаем сообщение от контроллера ({TIMEOUT} сек)...")
-    print(f"  {C.INFO}(retain=false: сообщение видно только в момент подключения контроллера){C.END}")
     got_state = events["state"].wait(timeout=TIMEOUT)
     got_topics = events["topics"].wait(timeout=3)
 
     # ── Если state не получен — пробуем MQTT-пинг через системный топик ──
     mqtt_alive = False
     if not got_state:
-        print(f"\n  {C.INFO}state=1 не получен (контроллер уже подключён, retain=false){C.END}")
+        print(f"\n  {C.INFO}Состояние контроллера не получено{C.END}")
         print(f"  {C.INFO}Пробуем MQTT-пинг...{C.END}")
         # Публикуем в системный топик контроллера — он подписан на <device>/system/#
         # getVersion вызовет execute(), но ответ пойдёт в usbprint.
@@ -276,16 +273,19 @@ def main():
     if got_state:
         r = results.get("state_retain", False)
         q = results.get("state_qos", -1)
-        print(f"  {C.OK}[OK]{C.END}   Контроллер онлайн (state={results['state']})")
+        all_ok = results["state"] == "1"
+        if all_ok:
+            print(f"  {C.OK}[OK]{C.END}   Контроллер онлайн (state=1)")
+        else:
+            print(f"  {C.FAIL}[FAIL]{C.END} Контроллер не онлайн (state={results['state']})")
         print(f"         QOS={q}, retain={'да' if r else 'нет'}")
         if r:
-            print(f"  {C.WARN}[WARN]{C.END} retain=true обнаружен! Ожидалось retain=false")
+            print(f"  {C.OK}[OK]{C.END}   Брокер вернул сохранённое состояние")
         else:
-            print(f"  {C.OK}[OK]{C.END}   retain=false подтверждён")
-        all_ok = True
+            print(f"  {C.INFO}Получено текущее обновление состояния{C.END}")
     elif mqtt_alive:
         print(f"  {C.OK}[OK]{C.END}   Контроллер подключён к MQTT (подтверждено через USB)")
-        print(f"         state=1 не получен через MQTT — это нормально (retain=false)")
+        print(f"         Состояние через MQTT не получено")
         print(f"         Для полного теста используйте --restart для перезагрузки перед проверкой")
         all_ok = True
     else:

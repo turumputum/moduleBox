@@ -482,23 +482,15 @@ class MQTTTestRunner:
         else:
             self._record("Список топиков получен", False, "Таймаут")
 
-    def test_retain_false(self):
-        """Тест 4: Проверяем, что retain=false (новый подписчик не получает старые сообщения)."""
-        log_head("Тест 4: retain = false")
-        test_topic = f"{self.device_name}/test_retain_check"
-
-        # Публикуем сообщение с retain=true от тестового клиента, потом
-        # ожидаем что контроллер НЕ шлёт с retain
+    def test_retained_state(self):
+        """Новый подписчик должен получить сохранённое состояние онлайн."""
+        log_head("Тест 4: сохранённое состояние MQTT")
         state_topic = f"clients/{self.device_name}/state"
-
-        time.sleep(2)  # дать контроллеру опубликовать
-
-        # Подключаемся позже — если retain=false, мы НЕ получим state=1
-        retained = {"got": False}
+        retained_online = threading.Event()
 
         def on_msg(c, u, msg):
-            if msg.topic == state_topic and msg.retain:
-                retained["got"] = True
+            if msg.topic == state_topic and msg.retain and msg.payload == b"1":
+                retained_online.set()
 
         client = self._make_client("test_retain")
         client.on_message = on_msg
@@ -506,15 +498,13 @@ class MQTTTestRunner:
         client.subscribe(state_topic, qos=1)
         client.loop_start()
 
-        time.sleep(3)  # ждём retained
+        received = retained_online.wait(timeout=3)
 
         client.disconnect()
         client.loop_stop()
 
         self._record(
-            "Retain = false",
-            not retained["got"],
-            "retained НЕ получен" if not retained["got"] else "ПОЛУЧЕН retained-сообщение!"
+            "Retained state=1", received, state_topic
         )
 
     def test_qos_publish(self):
@@ -689,7 +679,7 @@ def main():
         if device_ok:
             runner.test_device_topics()
             runner.test_qos_publish()
-            runner.test_retain_false()
+            runner.test_retained_state()
         runner.test_lwt()
 
         # ── USB-статус после тестов ──

@@ -24,6 +24,9 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=4320
 CONFIG_LWIP_TCP_WND_DEFAULT=2880
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
 
+# Resolve .local broker names through the socket API on MQTT reconnect.
+CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES=y
+
 # Put the mDNS task stack + allocations in PSRAM (also stops the OOM abort
 # in start_mdns_task when internal RAM is tight).
 CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
