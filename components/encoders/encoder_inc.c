@@ -33,7 +33,7 @@ extern configuration me_config;
 extern stateStruct me_state;
 
 #define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
-static const char *TAG = "ENCODER_INC";
+static const char *TAG = "ENCODER";
 
 #define INCREMENTAL 0
 #define ABSOLUTE 1

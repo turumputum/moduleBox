@@ -8,6 +8,7 @@
  */
 #include <sd_card.h>
 #include <string.h>
+#include <errno.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/FreeRTOSConfig.h"
@@ -249,9 +250,8 @@ void setLogLevel(uint8_t level){
 	esp_log_level_set("ARTNET_XL", level);
 	esp_log_level_set("3n_MOSFET", level);
 	esp_log_level_set("RFID", level);
-	esp_log_level_set("ENCODERS", level);
+	esp_log_level_set("ENCODER", level);
 	esp_log_level_set("DISTANCE_SENS", level);
-	esp_log_level_set("rotary_encoder", level);
 	esp_log_level_set("P9813", level);
 	esp_log_level_set("TACHOMETER", level);
 	esp_log_level_set("ANALOG", level);
@@ -742,18 +742,22 @@ void setWorkPermission(int slot)
    не спасает - там код просто не выполнится. */
 void safeRestart(void)
 {
+	ESP_LOGI(TAG, "RESTART: closing file log");
 	mblog_close();
 
 	if (me_state.sd_init_res == ESP_OK)
 	{
+		ESP_LOGI(TAG, "RESTART: unmounting SD");
 		spisd_umount_fs();
 	}
 	else if (s_wl_handle != WL_INVALID_HANDLE)
 	{
 		/* SD не поднялась - /sdcard обслуживает внутренний раздел storage */
+		ESP_LOGI(TAG, "RESTART: unmounting internal storage");
 		esp_vfs_fat_spiflash_unmount_rw_wl("/sdcard", s_wl_handle);
 	}
 
+	ESP_LOGI(TAG, "RESTART: calling esp_restart");
 	esp_restart();
 }
 
@@ -835,8 +839,9 @@ int moveUpdateToTheInternalStorage(void)
 	const char * 	outFname 	= "/int/UPDATE.FW";
 	FILE * 			fin;
 	FILE * 			fout;
-	int 			rd;
-	int 			wr;
+	size_t copied = 0;
+	const size_t progress_interval = 256 * 1024;
+	size_t next_progress = progress_interval;
 	/* Крупными кусками: FATFS на IDF 5.5.4 портит большие файлы при потоке мелких
 	   write() (см. manifest.c), да и 2 МБ по 64 байта копировались бы минуту. */
 	const size_t	chunk		= 32 * 1024;
@@ -850,12 +855,12 @@ int moveUpdateToTheInternalStorage(void)
 
 	if ((fin = fopen(inFname, "rb")) == NULL)
 	{
-		ESP_LOGI(TAG, "MOVE UPDATE: update file %s not found", inFname);
+		ESP_LOGI(TAG, "MOVE UPDATE: cannot open %s (errno=%d)", inFname, errno);
 		spisd_umount_fs();
 		return result;
 	}
 
-	ESP_LOGI(TAG, "MOVE UPDATE: update file is exists on SD, trying to move to internal storage...");
+	ESP_LOGI(TAG, "MOVE UPDATE: opened %s, allocating %zu-byte copy buffer", inFname, chunk);
 
 	if ((buff = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) == NULL &&
 	    (buff = malloc(chunk)) == NULL)
@@ -872,31 +877,63 @@ int moveUpdateToTheInternalStorage(void)
 			.format_if_mount_failed = true,
 			.allocation_unit_size = CONFIG_WL_SECTOR_SIZE
 	};
+	ESP_LOGI(TAG, "MOVE UPDATE: buffer ready, mounting storage on %s", base_path);
 	esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(base_path, "storage", &mount_config, &s_wl_handle);
 	
 	if (ESP_OK == err) 
 	{
+		ESP_LOGI(TAG, "MOVE UPDATE: mounted %s, checking space", base_path);
+		uint64_t total_bytes, free_bytes;
+		esp_err_t info_err = esp_vfs_fat_info(base_path, &total_bytes, &free_bytes);
+		if (info_err == ESP_OK)
+			ESP_LOGI(TAG, "MOVE UPDATE: %s free=%" PRIu64 " total=%" PRIu64 " bytes", base_path, free_bytes, total_bytes);
+		else
+			ESP_LOGW(TAG, "MOVE UPDATE: cannot get %s space: %s", base_path, esp_err_to_name(info_err));
+
+		ESP_LOGI(TAG, "MOVE UPDATE: opening %s for writing", outFname);
 		if ((fout = fopen(outFname, "w+b")) != NULL)
 		{
 			result = 0;
-
-			while ((rd = fread(buff, 1, chunk, fin)) > 0)
+			ESP_LOGI(TAG, "MOVE UPDATE: target open, reading first SD block");
+			while (1)
 			{
-				wr = fwrite(buff, 1, rd, fout);
-
-				if (wr != rd)
+				size_t rd = fread(buff, 1, chunk, fin);
+				if (ferror(fin))
 				{
-					ESP_LOGE(TAG, "MOVE UPDATE: error writting target file (%d of %d)", wr, rd);
+					ESP_LOGE(TAG, "MOVE UPDATE: SD read failed at %zu bytes (errno=%d)", copied, errno);
 					result = -1;
 					break;
 				}
+				if (rd == 0) break;
+				if (copied == 0)
+					ESP_LOGI(TAG, "MOVE UPDATE: first read returned %zu bytes, writing to %s", rd, outFname);
+				size_t wr = fwrite(buff, 1, rd, fout);
+				if (wr != rd)
+				{
+					ESP_LOGE(TAG, "MOVE UPDATE: write failed at %zu bytes (%zu of %zu, errno=%d)", copied, wr, rd, errno);
+					result = -1;
+					break;
+				}
+				if (copied == 0)
+					ESP_LOGI(TAG, "MOVE UPDATE: first write returned %zu bytes", wr);
+				copied += wr;
+				if (copied >= next_progress)
+				{
+					ESP_LOGI(TAG, "MOVE UPDATE: copied %zu bytes", copied);
+					next_progress += progress_interval;
+				}
 			}
 
-			fclose(fout);
+			ESP_LOGI(TAG, "MOVE UPDATE: closing %s after %zu bytes", outFname, copied);
+			if (fclose(fout) != 0)
+			{
+				ESP_LOGE(TAG, "MOVE UPDATE: target close failed (errno=%d)", errno);
+				result = -1;
+			}
 
 			if (!result)
 			{
-				ESP_LOGI(TAG, "MOVE UPDATE: succesfully moved '%s' to '%s'", inFname, outFname);
+				ESP_LOGI(TAG, "MOVE UPDATE: target closed, %zu bytes copied", copied);
 			}
 			else
 			{
@@ -907,10 +944,12 @@ int moveUpdateToTheInternalStorage(void)
 		}
 		else
 		{
-			ESP_LOGE(TAG, "MOVE UPDATE: failed to create target file '%s' on internal storage", outFname);
+			ESP_LOGE(TAG, "MOVE UPDATE: cannot create %s (errno=%d)", outFname, errno);
 		}
 
-		esp_vfs_fat_spiflash_unmount_rw_wl(base_path, s_wl_handle);
+		ESP_LOGI(TAG, "MOVE UPDATE: unmounting %s", base_path);
+		err = esp_vfs_fat_spiflash_unmount_rw_wl(base_path, s_wl_handle);
+		ESP_LOGI(TAG, "MOVE UPDATE: unmount %s returned %s", base_path, esp_err_to_name(err));
 		s_wl_handle = WL_INVALID_HANDLE;
 	}
 	else
@@ -918,16 +957,21 @@ int moveUpdateToTheInternalStorage(void)
 		ESP_LOGE(TAG, "MOVE UPDATE: failed to mount internal storage FATFS: %s", esp_err_to_name(err));
 	}
 
+	ESP_LOGI(TAG, "MOVE UPDATE: closing %s", inFname);
 	fclose(fin);
 	free(buff);
 
 	if (!result)
 	{
-		remove(inFname);
+		ESP_LOGI(TAG, "MOVE UPDATE: removing %s", inFname);
+		if (remove(inFname) != 0)
+			ESP_LOGW(TAG, "MOVE UPDATE: cannot remove %s (errno=%d)", inFname, errno);
 		requestFirmwareLoader();
 	}
 
-	spisd_umount_fs();		
+	ESP_LOGI(TAG, "MOVE UPDATE: unmounting SD");
+	spisd_umount_fs();
+	ESP_LOGI(TAG, "MOVE UPDATE: SD unmount returned, copy result=%d", result);
 
 	return result;
 }

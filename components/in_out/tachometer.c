@@ -5,9 +5,8 @@
 // ***************************************************************************
 //
 // Измеряет частоту входного сигнала на одном пине через аппаратный
-// счётчик импульсов PCNT. refreshRate раз в секунду считается приращение
-// счётчика за окно 1/refreshRate, делится на divider и приводится к
-// секунде или минуте.
+// счётчик PCNT. Для редких фронтов измеряется период, для частых -
+// приращение счётчика за фактическое время между публикациями.
 
 #include "in_out.h"
 #include "sdkconfig.h"
@@ -26,9 +25,12 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <sys/param.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/pulse_cnt.h"
+#include "tachometer_meter.h"
 
 // ОБЯЗАТЕЛЬНО: Включение сгенерированного манифеста
 #include <generated_files/gen_tachometer.h>
@@ -95,7 +97,7 @@ typedef struct {
     .front = TACHO_FRONT_RISE, \
     .divider = 1, \
     .timeQuant = TACHO_QUANT_SEC, \
-    .refreshRate = 1000, \
+    .refreshRate = 10, \
     .debounceGap = 0, \
     .threshold = 0, \
     .deadBand = 0, \
@@ -134,7 +136,8 @@ static void configure_tachometer(tacho_context_t *ctx, int slot_num) {
     ctx->front = get_option_enum_val(slot_num, "front", "rise", "fall", "any", NULL);
     ESP_LOGD(TAG, "Set front:%d for slot:%d", ctx->front, slot_num);
 
-    /* Делитель - сколько импульсов приходится на один оборот, целое 1-65535
+    /* Делитель - число учитываемых фронтов на оборот от 1 до 65535
+       При front any каждый импульс даёт два фронта
     */
     ctx->divider = get_option_int_val(slot_num, "divider", "", 1, 1, 65535);
     ESP_LOGD(TAG, "Set divider:%d for slot:%d", ctx->divider, slot_num);
@@ -144,8 +147,9 @@ static void configure_tachometer(tacho_context_t *ctx, int slot_num) {
     ctx->timeQuant = get_option_enum_val(slot_num, "timeQuant", "sec", "min", NULL);
     ESP_LOGD(TAG, "Set timeQuant:%d for slot:%d", ctx->timeQuant, slot_num);
 
-    /* Частота обновления в герцах - сколько раз в секунду пересчитываем частоту
-       и рапортуем при изменении. Окно подсчёта импульсов равно периоду 1/refreshRate
+    /* Частота обновления показаний в герцах - для редких импульсов измеряем
+       период между фронтами и удерживаем скорость до ожидаемого фронта
+       При опоздании показание снижается до нуля за два периода от последнего фронта
     */
     ctx->refreshRate = get_option_int_val(slot_num, "refreshRate", "Hz", 10, 1, 100);
     ESP_LOGD(TAG, "Set refreshRate:%d Hz for slot:%d", ctx->refreshRate, slot_num);
@@ -190,7 +194,7 @@ static void configure_tachometer(tacho_context_t *ctx, int slot_num) {
     // REPORTS
     // =============================================================================
 
-    /* Рапортует текущую частоту - целое значение 0-uint32
+    /* Рапортует текущую скорость в выбранных единицах с округлением до целого
     */
     ctx->valReport = stdreport_register(RPTT_int, slot_num, "", "event/val");
 
@@ -284,6 +288,12 @@ static int tachometer_pcnt_setup(tacho_context_t *ctx) {
 // TASK
 // =============================================================================
 
+static tacho_sample_t tachometer_sample(pcnt_unit_handle_t unit) {
+    int count;
+    ESP_ERROR_CHECK(pcnt_unit_get_count(unit, &count));
+    return (tacho_sample_t){ .count = (uint32_t)count, .us = esp_timer_get_time() };
+}
+
 static void tachometer_task(void *arg) {
     int slot_num = (int)(intptr_t)arg;
     tacho_context_t ctx = TACHO_CONTEXT_DEFAULT();
@@ -305,28 +315,26 @@ static void tachometer_task(void *arg) {
 
     me_state.command_queue[slot_num] = xQueueCreate(15, sizeof(command_message_t));
 
-    // Период обновления = окно подсчёта импульсов (мс), из refreshRate в Гц
-    uint32_t period_ms = 1000UL / (uint32_t)ctx.refreshRate;
-    if (period_ms < 1) period_ms = 1;
-
-    // Множитель приведения: импульсы/мс -> импульсы/сек(мин)
-    uint32_t scale = (ctx.timeQuant == TACHO_QUANT_MIN) ? 60000UL : 1000UL;
-
-    int last_count = 0;
+    const TickType_t report_ticks = MAX(1, (configTICK_RATE_HZ + ctx.refreshRate / 2) / ctx.refreshRate);
+    const TickType_t poll_ticks = MAX(1, pdMS_TO_TICKS(TACHO_POLL_MS));
+    const unsigned group = ctx.front == TACHO_FRONT_ANY ? 2 : 1;
+    const double scale = (ctx.timeQuant == TACHO_QUANT_MIN ? 60.0 : 1.0) / ctx.divider;
+    tacho_meter_t meter;
     uint32_t lastFreq = 0;
     int lastThreshold = 0;
     int firstReport = 1;
     int firstThreshold = 1;
-    float filtered = 0.0f;      // состояние EMA-фильтра
+    double filtered = 0.0;      // состояние EMA-фильтра
     int filterSeeded = 0;       // фильтр ещё не инициализирован первым отсчётом
 
     STDCOMMAND_PARAMS params = {0};
-    TickType_t lastWakeTime = xTaskGetTickCount();
 
     waitForWorkPermit(slot_num);
 
     // Стартовое состояние enable (retained)
     stdreport_enable(slot_num, ctx.active_state);
+    tacho_meter_reset(&meter, tachometer_sample(ctx.pcnt_unit));
+    TickType_t report_start = xTaskGetTickCount();
 
     while (1) {
         // --- Обработка команд (включая action/enable) ---
@@ -339,7 +347,8 @@ static void tachometer_task(void *arg) {
                 stdreport_enable(slot_num, ctx.active_state);
                 if (ctx.active_state) {
                     // сбрасываем базу счёта чтобы не получить скачок частоты
-                    pcnt_unit_get_count(ctx.pcnt_unit, &last_count);
+                    tacho_meter_reset(&meter, tachometer_sample(ctx.pcnt_unit));
+                    report_start = xTaskGetTickCount();
                     firstReport = 1;
                     firstThreshold = 1;
                     filterSeeded = 0;
@@ -347,41 +356,41 @@ static void tachometer_task(void *arg) {
             }
         }
 
-        if (xTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(period_ms)) == pdFALSE) {
-            lastWakeTime = xTaskGetTickCount();
-        }
-
-        int current_count = 0;
-        ESP_ERROR_CHECK(pcnt_unit_get_count(ctx.pcnt_unit, &current_count));
-
         if (!ctx.active_state) {
-            // держим базу синхронной, рапорты не шлём
-            last_count = current_count;
+            vTaskDelay(report_ticks);
             continue;
         }
 
-        uint32_t pulses = (uint32_t)(current_count - last_count);
-        last_count = current_count;
+        TickType_t elapsed = xTaskGetTickCount() - report_start;
+        if (elapsed < report_ticks) {
+            vTaskDelay(MIN(poll_ticks, report_ticks - elapsed));
+        }
+        tacho_sample_t sample = tachometer_sample(ctx.pcnt_unit);
+        tacho_meter_observe(&meter, sample, group);
+        TickType_t now_tick = xTaskGetTickCount();
+        elapsed = now_tick - report_start;
+        if (elapsed < report_ticks) {
+            continue;
+        }
+        report_start = now_tick - elapsed % report_ticks;
 
-        // freq = pulses * scale / (divider * period_ms), с округлением
-        uint64_t num = (uint64_t)pulses * scale;
-        uint64_t den = (uint64_t)ctx.divider * period_ms;
-        uint32_t freq = (den > 0) ? (uint32_t)((num + den / 2) / den) : 0;
-
-        // --- сглаживание EMA: filtered = filtered*(1-k) + freq*k ---
-        if (ctx.k < 1.0f) {
+        double speed = tacho_meter_hz(&meter, sample, group) * scale;
+        if (speed == 0) {
+            filterSeeded = 0;
+        } else if (ctx.k < 1.0f) {
             if (!filterSeeded) {
-                filtered = (float)freq;     // затравка первым отсчётом без разгона от нуля
+                filtered = speed;
                 filterSeeded = 1;
             } else {
-                filtered = filtered * (1.0f - ctx.k) + (float)freq * ctx.k;
+                filtered += ctx.k * (speed - filtered);
             }
-            freq = (uint32_t)(filtered + 0.5f);
+            speed = filtered;
         }
+        uint32_t freq = (uint32_t)MIN(speed + 0.5, (double)INT_MAX);
 
         // --- val: рапорт при изменении больше deadBand ---
         uint32_t diff = (freq > lastFreq) ? (freq - lastFreq) : (lastFreq - freq);
-        if (firstReport || diff > (uint32_t)ctx.deadBand) {
+        if (firstReport || diff > (uint32_t)ctx.deadBand || (speed == 0 && lastFreq != 0)) {
             stdreport_i(ctx.valReport, (int)freq);
             lastFreq = freq;
             firstReport = 0;

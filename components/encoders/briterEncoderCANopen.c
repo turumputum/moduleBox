@@ -18,7 +18,7 @@ extern uint8_t SLOTS_PIN_MAP[10][4];
 extern configuration me_config;
 extern stateStruct me_state;
 
-static const char *TAG = "BRITER_CANOPEN";
+static const char *TAG = "ENCODER";
 static const char *bitrate_names[] = {"500k", "1M", "250k", "125k", "100k"};
 
 typedef struct {

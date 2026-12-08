@@ -111,20 +111,11 @@ void crosslinker_(char* 	str,
 {
 	char crosslinks[strlen(rules) + 1];
 	strcpy(crosslinks,  rules);
-	char *crosslink = NULL;
-	char *croslink_rest = crosslinks;
-	uint8_t last_link = 0;
-	
-	do{
-		if (strstr(croslink_rest, ",") != NULL){
-			crosslink = strtok_r(croslink_rest, ",", &croslink_rest);
-			//to_do verify cross link len
-		}else{
-			crosslink = croslink_rest;
-			last_link = 1;
-		}
-		//ESP_LOGD(TAG, "Cross_link:%s croslink_rest:%s lastLink flag:%d", crosslink, croslink_rest, last_link);
-		if (strstr(crosslink, "->") != NULL){
+	char *rest = NULL;
+	for (char *crosslink = strtok_r(crosslinks, ",", &rest); crosslink;
+		 crosslink = strtok_r(NULL, ",", &rest)){
+		char *arrow = strstr(crosslink, "->");
+		if (arrow != NULL){
 			
 			char eventMem[strlen(str)+1];
 			strcpy(eventMem, str);
@@ -134,35 +125,23 @@ void crosslinker_(char* 	str,
 				event = event + strlen(me_config.deviceName) + 1;
 			}
 
-			char *trigger=NULL;
+			char *trigger = crosslink + strspn(crosslink, " \t");
 			char *trigerVal=NULL;
-			char *action=NULL;
+			char *action = arrow + 2;
 			char *actionVal=NULL;
 			char valBuf[24];
 
-			char memForCopy[strlen(crosslink)+1];
-			strcpy(memForCopy, crosslink);
-			char *crosslinkCopy = memForCopy;
-
-			if(strstr(crosslink, "->")!= NULL){
-				action = strstr(crosslink, "->");
-				*action = '\0';
-				action+=2;
-				if(strstr(action, ":")!= NULL){
-					action = strtok_r(action, ":", &actionVal);
-				}
-				trigger = crosslink;
-			}else{
-				break;
+			/* Пробелы вокруг стрелки разделяют части правила. */
+			while (arrow > trigger && (arrow[-1] == ' ' || arrow[-1] == '\t')){
+				arrow--;
 			}
-			//trigger = strtok_r(crosslinkCopy, "->", &action);
-			//ESP_LOGD(TAG, "Trigger:%s action:%s actionVal:%s", trigger, action, actionVal);
-			/* После strtok_r по ',' второй и далее кросслинки могут начинаться
-			   с одного или нескольких пробелов/табов (пользователи часто
-			   пишут `, ...` или `,  ...` для читаемости). Срезаем все. */
-			while(trigger[0]==' ' || trigger[0]=='\t'){
-				trigger++;
+			*arrow = '\0';
+			action += strspn(action, " \t");
+			actionVal = strchr(action, ':');
+			if (actionVal != NULL){
+				*actionVal++ = '\0';
 			}
+			if (!*trigger || !*action) continue;
 			if(strstr(trigger, "#")!= NULL){
 				if(strstr(trigger, ":")!= NULL){
 					trigger = strtok(trigger, ":");
@@ -225,7 +204,7 @@ void crosslinker_(char* 	str,
 						}
 					}
 
-					if(strchr(actionVal, '@')!= NULL){
+					if(actionVal != NULL && strchr(actionVal, '@')!= NULL){
 						if(val == 1){
 							actionVal="1\0";
 						}else{
@@ -234,7 +213,7 @@ void crosslinker_(char* 	str,
 					}else{
 						if(val != 1){
 							//ESP_LOGD(TAG, "skip execution");
-							goto skip;
+							continue;
 						}
 					}
 					
@@ -280,7 +259,6 @@ void crosslinker_(char* 	str,
 					//ESP_LOGD(TAG, "compare action:%s topic:%s",action, me_state.action_topic_list[i]);
 					if(strstr(action, me_state.action_topic_list[i])!=NULL){
 						//ESP_LOGD(TAG, "Found custom action topic:%s", me_state.action_topic_list[i]);
-						action = strtok(action, ":");
 						strcpy(output_action, action);
 						if(actionVal!=NULL){
 							strcat(output_action, ":");
@@ -290,13 +268,6 @@ void crosslinker_(char* 	str,
 					}
 				}
 
-				/* strtok может вернуть NULL для пустой/только-разделитель строки.
-				   Также действие могло потеряться из-за повреждения буфера. Защищаемся. */
-				action = strtok(action, ":");
-				if(action==NULL){
-					ESP_LOGW(TAG, "crosslink: action NULL after strtok, skipping");
-					goto skip;
-				}
 				if(actionVal!=NULL){
 					sprintf(output_action, "%s/%s:%s", me_config.deviceName, action, actionVal);
 				}else{
@@ -317,15 +288,8 @@ void crosslinker_(char* 	str,
 			}else{
 				//ESP_LOGD(TAG, "BAD event:%s, trigger=%s, action=%s", event, trigger, action);
 			}
-			//vPortFree(crosslinkCopy);
 		}
-		
-		skip:
-		if (last_link == 1){
-			//ESP_LOGD(TAG, "Break on last link");
-			break;
-		}
-	} while (crosslink != NULL);
+	}
 		
 }
 

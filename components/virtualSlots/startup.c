@@ -13,7 +13,6 @@
 #include "esp_log.h"
 #include "stateConfig.h"
 #include <stdreport.h>
-#include <stdcommand.h>
 #include "reporter.h"
 #include "me_slot_config.h"
 
@@ -48,9 +47,8 @@ void configure_startup(PSTARTUP_CONFIG ch, int slot_num)
     {
         char t_str[strlen(me_config.deviceName) + strlen("/startup_0") + 3];
         sprintf(t_str, "%s/startup_%d", me_config.deviceName, slot_num);
-        me_state.action_topic_list[slot_num] = strdup(t_str);
         me_state.trigger_topic_list[slot_num] = strdup(t_str);
-        ESP_LOGD(TAG, "Standart topic:%s", me_state.action_topic_list[slot_num]);
+        ESP_LOGD(TAG, "Startup topic:%s", me_state.trigger_topic_list[slot_num]);
     }
 
     /* Рапортует при старте
@@ -61,8 +59,6 @@ void configure_startup(PSTARTUP_CONFIG ch, int slot_num)
 
 void startup_task(void *arg) {
     int slot_num = (int)(intptr_t)arg;
-
-    me_state.command_queue[slot_num] = xQueueCreate(5, sizeof(command_message_t));
 
     STARTUP_CONFIG ch;
     configure_startup(&ch, slot_num);
