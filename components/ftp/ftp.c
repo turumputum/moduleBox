@@ -45,6 +45,7 @@
 
 //#include "dirent.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 //#include "esp_spi_flash.h"
 #include "nvs_flash.h"
 //#include "esp_event.h"
@@ -63,6 +64,9 @@
 #include "ftp.h"
 
 #define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
+
+#define FTP_UPLOAD_BUFFER_SIZE (8 * 1024)
+#define FTP_PROGRESS_INTERVAL (256 * 1024U)
 
 //extern int FTP_TASK_FINISH_BIT;
 //extern EventGroupHandle_t xEventTask;
@@ -215,6 +219,15 @@ static bool ftp_open_file (PCLIENT cl, const char *path, const char *mode) {
 		return false;
 	}
 	cl->ftp_data.e_open = E_FTP_FILE_OPEN;
+	if (mode[0] == 'w' || mode[0] == 'a') {
+		char *buffer = heap_caps_malloc(FTP_UPLOAD_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		if (buffer && setvbuf(cl->ftp_data.fp, buffer, _IOFBF, FTP_UPLOAD_BUFFER_SIZE) == 0) {
+			cl->ftp_data.upload_buffer = buffer;
+		} else {
+			free(buffer);
+			ESP_LOGW(TAG_CL, "Using default file buffer for %s", path);
+		}
+	}
 	
 	char* on;
 	if ((on = strrchr(path, '/')) != 0)
@@ -224,26 +237,27 @@ static bool ftp_open_file (PCLIENT cl, const char *path, const char *mode) {
 	else
 		on = path;
 
-	if (!strcasecmp(on, "config.ini"))
-	{
-		cl->ftp_data.configItIs = 1;
-	}
+	cl->ftp_data.configItIs = !strcasecmp(on, "config.ini");
 
 
 	return true;
 }
 
 //--------------------------------------
-static void ftp_close_files_dir (PCLIENT cl) {
+static int ftp_close_files_dir (PCLIENT cl) {
+	int result = 0;
 	if (cl->ftp_data.e_open == E_FTP_FILE_OPEN) {
-		fclose(cl->ftp_data.fp);
+		result = fclose(cl->ftp_data.fp);
+		free(cl->ftp_data.upload_buffer);
+		cl->ftp_data.upload_buffer = NULL;
 		cl->ftp_data.fp = NULL;
 	}
 	else if (cl->ftp_data.e_open == E_FTP_DIR_OPEN) {
-		closedir(cl->ftp_data.dp);
+		result = closedir(cl->ftp_data.dp);
 		cl->ftp_data.dp = NULL;
 	}
 	cl->ftp_data.e_open = E_FTP_NOTHING_OPEN;
+	return result;
 }
 
 //------------------------------------------------
@@ -262,8 +276,6 @@ static void ftp_close_filesystem_on_error (PCLIENT cl) {
 //---------------------------------------------------------------------------------------------
 static ftp_result_t ftp_read_file (PCLIENT cl, char *filebuf, uint32_t desiredsize, uint32_t *actualsize) 
 {
-	ESP_LOGI(TAG_CL, "ftp_read_file: filebuf=[%p] desiredsize=[%u]", filebuf, (unsigned)desiredsize);
-
 	ftp_result_t result = E_FTP_RESULT_CONTINUE;
 	//MUTEX_LOCK
 	*actualsize = fread(filebuf, 1, desiredsize, cl->ftp_data.fp);
@@ -286,11 +298,6 @@ static ftp_result_t ftp_write_file (PCLIENT cl, char *filebuf, uint32_t size) {
 	ftp_result_t result = E_FTP_RESULT_FAILED;
 	uint32_t actualsize = fwrite(filebuf, 1, size, cl->ftp_data.fp);
 	if (actualsize == size) {
-		if (cl->ftp_data.configItIs && !cl->ftp_data.configWasWritten)
-		{
-			cl->ftp_data.configWasWritten = 1;
-		}
-
 		result = E_FTP_RESULT_OK;
 	} else {
 		ftp_close_files_dir(cl);
@@ -748,14 +755,12 @@ static void ftp_send_file_data(PCLIENT cl, uint32_t datasize)
 	ftp_result_t result;
 	uint32_t timeout = 200;
 
-	ESP_LOGI(TAG_CL, "Send file data: (%"PRIu32")", datasize);
 	vTaskDelay(1);
 
 	while (1) {
 		result = send(cl->ftp_data.d_sd, cl->ftp_data.dBuffer, datasize, 0);
 		if (result == datasize) {
 			vTaskDelay(1);
-			ESP_LOGI(TAG_CL, "Send OK");
 			break;
 		}
 		else {
@@ -778,7 +783,8 @@ static ftp_result_t ftp_recv_non_blocking (int32_t sd, void *buff, int32_t Maxle
 
 	*rxLen = recv(sd, buff, Maxlen, 0);
 	if (*rxLen > 0) return E_FTP_RESULT_OK;
-	else if (errno != EAGAIN) return E_FTP_RESULT_FAILED;
+	if (*rxLen == 0) return E_FTP_RESULT_CLOSED;
+	if (errno != EAGAIN && errno != EWOULDBLOCK) return E_FTP_RESULT_FAILED;
 
 	return E_FTP_RESULT_CONTINUE;
 }
@@ -1470,6 +1476,7 @@ static void ftp_wait_for_enabled (PCLIENT cl) {
 
 //---------------------
 void ftp_deinit(PCLIENT cl) {
+	ftp_close_files_dir(cl);
 	if (cl->ftp_path) free(cl->ftp_path);
 	if (cl->ftp_cmd_buffer) free(cl->ftp_cmd_buffer);
 	if (cl->ftp_data.dBuffer) free(cl->ftp_data.dBuffer);
@@ -1600,7 +1607,9 @@ int ftp_run (PCLIENT  cl, uint32_t elapsed)
 					if (readsize > 0) {
 						ftp_send_file_data(cl, readsize);
 						cl->ftp_data.total += readsize;
-						ESP_LOGI(TAG_CL, "Sent %"PRIu32", total: %"PRIu32, readsize, cl->ftp_data.total);
+						if (cl->ftp_data.total % FTP_PROGRESS_INTERVAL < readsize) {
+							ESP_LOGI(TAG_CL, "Sent total: %"PRIu32, cl->ftp_data.total);
+						}
 					}
 					if (result == E_FTP_RESULT_OK) {
 						ftp_send_reply(cl, 226, NULL);
@@ -1629,7 +1638,9 @@ int ftp_run (PCLIENT  cl, uint32_t elapsed)
 					}
 					else {
 						cl->ftp_data.total += len;
-						ESP_LOGI(TAG_CL, "Received %"PRIu32", total: %"PRIu32, len, cl->ftp_data.total);
+						if (cl->ftp_data.total % FTP_PROGRESS_INTERVAL < (uint32_t)len) {
+							ESP_LOGI(TAG_CL, "Received total: %"PRIu32, cl->ftp_data.total);
+						}
 					}
 				}
 				else if (result == E_FTP_RESULT_CONTINUE) {
@@ -1642,8 +1653,15 @@ int ftp_run (PCLIENT  cl, uint32_t elapsed)
 					}
 				}
 				else {
-					// File received (E_FTP_RESULT_FAILED)
-					ftp_close_files_dir(cl);
+					int close_result = ftp_close_files_dir(cl);
+					if (result != E_FTP_RESULT_CLOSED || close_result != 0) {
+						ftp_send_reply(cl, close_result != 0 ? 451 : 426, NULL);
+						cl->ftp_data.state = E_FTP_STE_END_TRANSFER;
+						break;
+					}
+					if (cl->ftp_data.configItIs && cl->ftp_data.total > 0) {
+						cl->ftp_data.configWasWritten = 1;
+					}
 					ftp_send_reply(cl, 226, NULL);
 					cl->ftp_data.state = E_FTP_STE_END_TRANSFER;
 					ESP_LOGI(TAG_CL, "File received (%"PRIu32" bytes in %"PRIu32" msec).", cl->ftp_data.total, cl->ftp_data.time);

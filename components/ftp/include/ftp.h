@@ -78,7 +78,8 @@ typedef enum {
 typedef enum {
     E_FTP_RESULT_OK = 0,
     E_FTP_RESULT_CONTINUE,
-    E_FTP_RESULT_FAILED
+    E_FTP_RESULT_FAILED,
+    E_FTP_RESULT_CLOSED
 } ftp_result_t;
 
 typedef struct {
@@ -101,6 +102,7 @@ typedef enum {
 
 typedef struct {
     uint8_t         *dBuffer;
+    char            *upload_buffer;
     uint32_t        ctimeout;
     union {
         DIR         *dp;
